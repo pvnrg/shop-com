@@ -1,0 +1,676 @@
+// ============================================================================
+// Multi-tenant SaaS Retail ERP — PostgreSQL schema (Prisma ORM)
+//
+// Tenant isolation strategy: shared database / shared schema, discriminated
+// by `tenant_id` on every operational row. Every operational table carries
+// tenant_id as a required FK to `tenants` and a composite (tenant_id, id)
+// index, so any query scoped by tenant is index-covered and a lookup by id
+// can be defensively re-checked against tenant_id at the application layer.
+//
+// That application-layer filtering is backstopped by Postgres Row-Level
+// Security — see prisma/migrations/*_add_row_level_security and
+// *_fix_rls_empty_setting (Prisma doesn't manage RLS policies natively, so
+// they're hand-written raw SQL) plus lib/tenant-db.ts's withTenantScope(),
+// which every tenant-scoped query in the app now runs through. `tenants`,
+// `users`, and `sessions` are the deliberate exceptions — see the RLS
+// migration's header comment for why.
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ----------------------------------------------------------------------------
+// Enums
+// ----------------------------------------------------------------------------
+
+enum SubscriptionPlan {
+  TRIAL
+  BASIC
+  PRO
+  ENTERPRISE
+}
+
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  SUSPENDED
+  CANCELLED
+}
+
+enum BusinessType {
+  PRODUCT
+  SERVICE
+}
+
+enum UserRole {
+  SUPERADMIN // platform-level, not scoped to a single tenant
+  OWNER
+  BILLING_MANAGER
+  CASHIER
+}
+
+enum TaxType {
+  INTRA_STATE // buyer & seller same state -> CGST + SGST
+  INTER_STATE // different states -> IGST
+}
+
+enum InvoiceStatus {
+  DRAFT
+  ISSUED
+  CANCELLED
+}
+
+enum PaymentStatus {
+  UNPAID
+  PARTIAL
+  PAID
+}
+
+enum AuditAction {
+  LOGIN
+  LOGOUT
+  TEAM_MEMBER_ADDED
+  TEAM_MEMBER_ROLE_CHANGED
+  TEAM_MEMBER_DEACTIVATED
+  TEAM_MEMBER_REACTIVATED
+  BUSINESS_PROFILE_UPDATED
+  CUSTOMER_CREATED
+  CUSTOMER_UPDATED
+  CUSTOMER_DEACTIVATED
+  INVENTORY_ITEM_CREATED
+  STOCK_ADJUSTED
+  STOCK_RECEIVED
+  INVOICE_CREATED
+  INVOICE_CANCELLED
+  PAYMENT_RECORDED
+  SUPPLIER_CREATED
+  SUPPLIER_UPDATED
+  SUPPLIER_DEACTIVATED
+  PASSWORD_CHANGED
+  TEAM_MEMBER_PASSWORD_RESET
+  SESSION_REVOKED
+  INVOICE_LINK_SENT
+  TENANT_ACTIVATED
+  TENANT_DEACTIVATED
+  SUPERADMIN_PASSWORD_RESET
+  TENANT_CREATED_BY_ADMIN
+  SUPERADMIN_IMPERSONATION_STARTED
+  SUPERADMIN_IMPERSONATION_ENDED
+}
+
+// ----------------------------------------------------------------------------
+// Tenants
+// ----------------------------------------------------------------------------
+
+model Tenant {
+  id           String  @id @default(uuid()) @db.Uuid
+  businessName String  @map("business_name")
+  legalName    String? @map("legal_name")
+
+  // Custom subdomain routing, e.g. "clothing" -> clothing.shop.com
+  subdomain String @unique
+
+  gstin     String? // GST Identification Number
+  panNumber String? @map("pan_number")
+
+  addressLine1 String? @map("address_line1")
+  addressLine2 String? @map("address_line2")
+  city         String?
+  state        String?
+  stateCode    String? @map("state_code") // 2-digit GST state code — drives CGST/SGST vs IGST
+  pincode      String?
+  country      String  @default("IN")
+
+  phone   String?
+  email   String?
+  logoUrl String? @map("logo_url")
+
+  timezone String @default("Asia/Kolkata")
+  currency String @default("INR")
+
+  // Chosen once at signup — drives copy/labeling and the *default* value
+  // of InventoryItem.isStockTracked for items this tenant creates from now
+  // on. Does NOT lock the tenant into one kind of item: the create-item
+  // form always exposes the isStockTracked toggle, so a PRODUCT tenant can
+  // add a non-tracked service line and a SERVICE tenant can add a
+  // stock-tracked product line. See InventoryItem.isStockTracked.
+  businessType BusinessType @default(PRODUCT) @map("business_type")
+
+  subscriptionPlan      SubscriptionPlan   @default(TRIAL) @map("subscription_plan")
+  subscriptionStatus    SubscriptionStatus @default(TRIALING) @map("subscription_status")
+  trialEndsAt           DateTime?          @map("trial_ends_at")
+  subscriptionStartedAt DateTime?          @map("subscription_started_at")
+  subscriptionEndsAt    DateTime?          @map("subscription_ends_at")
+
+  isActive Boolean @default(true) @map("is_active")
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  users            User[]
+  sessions         Session[]
+  inventoryItems   InventoryItem[]
+  stockAdjustments StockAdjustment[]
+  customers        Customer[]
+  suppliers        Supplier[]
+  invoices         Invoice[]
+  invoiceItems     InvoiceItem[]
+  invoiceCounters  InvoiceCounter[]
+  invoicePayments  InvoicePayment[]
+  auditLogs        AuditLog[]
+  loginAttempts    LoginAttempt[]
+
+  @@map("tenants")
+}
+
+// ----------------------------------------------------------------------------
+// Users
+// ----------------------------------------------------------------------------
+
+model User {
+  id String @id @default(uuid()) @db.Uuid
+
+  // Nullable only for SUPERADMIN: platform admins administer every tenant
+  // and are not themselves owned by one. All other roles require a tenant.
+  tenantId String? @map("tenant_id") @db.Uuid
+
+  email        String
+  passwordHash String   @map("password_hash")
+  firstName    String   @map("first_name")
+  lastName     String?  @map("last_name")
+  phone        String?
+  role         UserRole
+
+  isActive    Boolean   @default(true) @map("is_active")
+  lastLoginAt DateTime? @map("last_login_at")
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  tenant               Tenant?    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  invoicesCreated      Invoice[]  @relation("InvoiceCreatedBy")
+  sessions             Session[]
+  // Every session this user (always a SUPERADMIN in practice) has ever
+  // impersonated someone else through — see Session.impersonatedByUserId.
+  impersonatedSessions Session[]  @relation("SessionImpersonatedBy")
+  auditLogs            AuditLog[]
+
+  // Login is scoped per tenant subdomain, so the same email may be reused
+  // across different tenants. SUPERADMIN rows (tenantId = NULL) are exempt
+  // from this constraint in Postgres, since NULL values are not compared
+  // as equal — enforce global-uniqueness for superadmin emails at the
+  // application layer.
+  @@unique([tenantId, email])
+  @@index([tenantId, id])
+  @@map("users")
+}
+
+// ----------------------------------------------------------------------------
+// Sessions
+//
+// Server-side session backing an HTTP-only cookie. The cookie value IS the
+// session id (a random UUID) — an opaque bearer token, not a JWT, so
+// revocation is just deleting the row. tenantId is denormalized from the
+// user for a cheap cross-check against the tenant the request is actually
+// on (see lib/auth.ts requireSession()): a session cookie only has meaning
+// on the exact host that set it (no cross-subdomain cookie domain is ever
+// configured), but verifying it explicitly rather than trusting that
+// costs nothing and matches this app's "never trust implicit context"
+// pattern used everywhere else for tenant scoping.
+// ----------------------------------------------------------------------------
+
+model Session {
+  id String @id @default(uuid()) @db.Uuid
+
+  userId   String  @map("user_id") @db.Uuid
+  tenantId String? @map("tenant_id") @db.Uuid
+
+  // Set once at login from the request's User-Agent header — shown back to
+  // the user on the "active sessions" list so they can tell devices apart
+  // well enough to recognize "that's not me." Not a fingerprinting effort,
+  // just a label.
+  userAgent String? @map("user_agent")
+
+  // Bumped periodically (not every request — see lib/auth.ts) while the
+  // session is used. Lets a long-lived session still be treated as expired
+  // after a stretch of real inactivity, instead of only ever expiring on
+  // the fixed 30-day absolute deadline below.
+  lastActiveAt DateTime @default(now()) @map("last_active_at")
+
+  expiresAt DateTime @map("expires_at")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  // Set only when this session was created via superadmin impersonation
+  // (see lib/auth.ts's createLoginExchangeToken() impersonatedByUserId
+  // param, and app/admin/(protected)/tenants/[id]/actions.ts
+  // startImpersonation()) rather than a normal login. The impersonated
+  // user's session is otherwise identical to a real one — this is what
+  // drives the "you're being viewed by a platform admin" banner (see
+  // app/[subdomain]/layout.tsx) and makes ending it log distinctly from a
+  // normal logout. Always null for a session created by the user's own
+  // login.
+  impersonatedByUserId String? @map("impersonated_by_user_id") @db.Uuid
+
+  user           User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tenant         Tenant? @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  impersonatedBy User?   @relation("SessionImpersonatedBy", fields: [impersonatedByUserId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+// ----------------------------------------------------------------------------
+// Login attempt tracking
+//
+// Keyed by (tenant, email) rather than an existing User row so lockout
+// behavior is identical whether or not that email actually has an
+// account — otherwise an attacker could tell real emails from fake ones by
+// noticing which usernames eventually trigger a lockout message. See the
+// login action's comment on preserving that same anti-enumeration property
+// for its generic "Invalid email or password" error.
+// ----------------------------------------------------------------------------
+
+model LoginAttempt {
+  id String @id @default(uuid()) @db.Uuid
+
+  // Nullable for the same reason as User.tenantId: a SUPERADMIN logs in on
+  // the platform-wide /admin/login form, not any tenant's subdomain, so
+  // their lockout row has no tenant to belong to. Postgres doesn't treat
+  // two NULLs as equal, so @@unique([tenantId, email]) below can't stop two
+  // rows for the same superadmin email from existing — lib/login-attempts.ts
+  // enforces that case itself (find-then-upsert) instead of relying on a DB
+  // constraint. A dedicated RLS policy (see the RLS migration) additionally
+  // allows tenant_id IS NULL rows through regardless of app.tenant_id.
+  tenantId String? @map("tenant_id") @db.Uuid
+  email    String
+
+  failedCount Int       @default(0) @map("failed_count")
+  lockedUntil DateTime? @map("locked_until")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+
+  tenant Tenant? @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, email])
+  @@map("login_attempts")
+}
+
+// ----------------------------------------------------------------------------
+// Inventory
+// ----------------------------------------------------------------------------
+
+model InventoryItem {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  sku         String
+  itemName    String  @map("item_name")
+  description String?
+  category    String?
+  unit        String  @default("PCS") // UOM: PCS, KG, LTR, BOX, ...
+
+  hsnSacCode String  @map("hsn_sac_code") // HSN for goods / SAC for services
+  gstRate    Decimal @default(0) @map("gst_rate") @db.Decimal(5, 2) // e.g. 18.00 = 18%
+
+  purchasePrice Decimal  @map("purchase_price") @db.Decimal(12, 2)
+  sellingPrice  Decimal  @map("selling_price") @db.Decimal(12, 2)
+  mrp           Decimal? @db.Decimal(12, 2)
+
+  currentStock Decimal @default(0) @map("current_stock") @db.Decimal(12, 3)
+  reorderLevel Decimal @default(0) @map("reorder_level") @db.Decimal(12, 3)
+
+  // Per-item override of whether this SKU participates in stock
+  // tracking/valuation and createInvoice's atomic check-and-decrement.
+  // Defaults from tenant.businessType at creation time but is independently
+  // togglable per item — this, not Tenant.businessType, is what
+  // createInvoice/adjustStock actually branch on.
+  isStockTracked Boolean @default(true) @map("is_stock_tracked")
+
+  isActive Boolean @default(true) @map("is_active")
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  tenant           Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  invoiceItems     InvoiceItem[]
+  stockAdjustments StockAdjustment[]
+
+  @@unique([tenantId, sku]) // SKU is unique within a tenant, not globally
+  @@index([tenantId, id])
+  @@index([tenantId, hsnSacCode])
+  @@map("inventory")
+}
+
+// ----------------------------------------------------------------------------
+// Stock adjustments
+//
+// Not explicitly requested as a table, but required to make "tracking the
+// reason for adjustment" real: a reason is only meaningful as part of a
+// persisted audit trail (who/when/why stock moved), not as a value that
+// gets applied to inventory.current_stock and then discarded.
+// ----------------------------------------------------------------------------
+
+enum StockAdjustmentType {
+  ADD
+  REMOVE
+  SET
+}
+
+model StockAdjustment {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  inventoryItemId String @map("inventory_item_id") @db.Uuid
+
+  adjustmentType StockAdjustmentType @map("adjustment_type")
+  previousStock  Decimal             @map("previous_stock") @db.Decimal(12, 3)
+  newStock       Decimal             @map("new_stock") @db.Decimal(12, 3)
+  quantityDelta  Decimal             @map("quantity_delta") @db.Decimal(12, 3)
+  reason         String
+
+  // Populated only for a supplier-tagged "receive stock" adjustment (always
+  // ADD) — an ordinary ad-hoc correction leaves both null. Kept on this
+  // table rather than a parallel "stock receipt" model so there's a single
+  // source of truth for every stock movement, supplier-linked or not.
+  supplierId String?  @map("supplier_id") @db.Uuid
+  unitCost   Decimal? @map("unit_cost") @db.Decimal(12, 2)
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  tenant        Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  inventoryItem InventoryItem @relation(fields: [inventoryItemId], references: [id], onDelete: Cascade)
+  supplier      Supplier?     @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, id])
+  @@index([tenantId, inventoryItemId])
+  @@index([tenantId, supplierId])
+  @@map("stock_adjustments")
+}
+
+// ----------------------------------------------------------------------------
+// Suppliers
+//
+// A directory plus a record of what was received and at what cost — not an
+// approval workflow. Receiving stock against a supplier just tags a normal
+// StockAdjustment (ADD) with supplierId/unitCost; there's no draft/sent/
+// partially-received purchase-order lifecycle here.
+// ----------------------------------------------------------------------------
+
+model Supplier {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  name  String
+  phone String?
+  email String?
+  gstin String?
+
+  address String?
+  city    String?
+  state   String?
+  pincode String?
+
+  isActive Boolean @default(true) @map("is_active")
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  tenant           Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  stockAdjustments StockAdjustment[]
+
+  @@index([tenantId, id])
+  @@map("suppliers")
+}
+
+// ----------------------------------------------------------------------------
+// Customers
+// ----------------------------------------------------------------------------
+
+model Customer {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  name  String
+  phone String?
+  email String?
+  gstin String?
+
+  billingAddress  String? @map("billing_address")
+  shippingAddress String? @map("shipping_address")
+  city            String?
+  state           String?
+  stateCode       String? @map("state_code")
+  pincode         String?
+
+  outstandingBalance Decimal @default(0) @map("outstanding_balance") @db.Decimal(14, 2)
+
+  isActive Boolean @default(true) @map("is_active")
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  tenant   Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  invoices Invoice[]
+
+  @@index([tenantId, id])
+  @@index([tenantId, phone])
+  @@map("customers")
+}
+
+// ----------------------------------------------------------------------------
+// Invoice sequential numbering (per tenant, per financial year)
+//
+// Bill numbers must be gap-free and sequential per tenant for GST audit
+// trails. A dedicated counter row (rather than a DB SEQUENCE, which cannot
+// be scoped per tenant) lets the app allocate the next number inside the
+// same transaction as the invoice insert:
+//   UPDATE invoice_counters
+//   SET last_number = last_number + 1
+//   WHERE tenant_id = $1 AND financial_year = $2
+//   RETURNING last_number;
+// ----------------------------------------------------------------------------
+
+model InvoiceCounter {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  financialYear String @map("financial_year") // e.g. "2025-26"
+  prefix        String @default("INV")
+  lastNumber    Int    @default(0) @map("last_number")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, financialYear])
+  @@index([tenantId, id])
+  @@map("invoice_counters")
+}
+
+// ----------------------------------------------------------------------------
+// Invoices
+// ----------------------------------------------------------------------------
+
+model Invoice {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  customerId  String? @map("customer_id") @db.Uuid
+  createdById String? @map("created_by_id") @db.Uuid
+
+  // Human-facing sequential bill number, formatted from InvoiceCounter,
+  // e.g. "INV/2025-26/000123". Unique per tenant, never globally.
+  invoiceNumber String @map("invoice_number")
+  invoiceSeq    Int    @map("invoice_seq") // raw counter value backing invoiceNumber
+
+  // Backs the public, unauthenticated /i/[publicToken] share link (see
+  // app/[subdomain]/i/[token]/page.tsx) — deliberately a separate opaque
+  // value from `id` rather than reusing it, so the link handed to a
+  // customer over SMS/WhatsApp can be reasoned about independently of the
+  // id every authenticated route uses (e.g. rotated later without
+  // affecting anything else that references this invoice).
+  publicToken String @unique @default(uuid()) @map("public_token") @db.Uuid
+
+  invoiceDate DateTime  @default(now()) @map("invoice_date")
+  dueDate     DateTime? @map("due_date")
+
+  placeOfSupplyState String  @map("place_of_supply_state")
+  taxType            TaxType @default(INTRA_STATE) @map("tax_type")
+
+  subtotal       Decimal @default(0) @db.Decimal(14, 2)
+  discountRate   Decimal @default(0) @map("discount_rate") @db.Decimal(5, 2)
+  discountAmount Decimal @default(0) @map("discount_amount") @db.Decimal(14, 2)
+  taxableAmount  Decimal @default(0) @map("taxable_amount") @db.Decimal(14, 2)
+
+  cgstAmount  Decimal @default(0) @map("cgst_amount") @db.Decimal(14, 2)
+  sgstAmount  Decimal @default(0) @map("sgst_amount") @db.Decimal(14, 2)
+  igstAmount  Decimal @default(0) @map("igst_amount") @db.Decimal(14, 2)
+  roundOff    Decimal @default(0) @map("round_off") @db.Decimal(6, 2)
+  totalAmount Decimal @default(0) @map("total_amount") @db.Decimal(14, 2)
+
+  amountPaid Decimal @default(0) @map("amount_paid") @db.Decimal(14, 2)
+  balanceDue Decimal @default(0) @map("balance_due") @db.Decimal(14, 2)
+
+  status        InvoiceStatus @default(ISSUED)
+  paymentStatus PaymentStatus @default(UNPAID) @map("payment_status")
+
+  notes String?
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  tenant    Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  customer  Customer?        @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  createdBy User?            @relation("InvoiceCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  items     InvoiceItem[]
+  payments  InvoicePayment[]
+
+  // The sequential bill number is unique within a tenant, isolating each
+  // tenant's numbering series from every other tenant's.
+  @@unique([tenantId, invoiceNumber])
+  @@index([tenantId, id])
+  @@index([tenantId, customerId])
+  @@index([tenantId, paymentStatus])
+  @@index([tenantId, invoiceDate])
+  @@map("invoices")
+}
+
+// ----------------------------------------------------------------------------
+// Invoice line items
+// ----------------------------------------------------------------------------
+
+model InvoiceItem {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  invoiceId       String  @map("invoice_id") @db.Uuid
+  inventoryItemId String? @map("inventory_item_id") @db.Uuid
+
+  // Snapshot fields: billed name/HSN must stay frozen even if the catalog
+  // item is later renamed or reclassified, to keep historical invoices accurate.
+  itemName   String @map("item_name")
+  hsnSacCode String @map("hsn_sac_code")
+  unit       String @default("PCS")
+
+  quantity  Decimal @db.Decimal(12, 3)
+  unitPrice Decimal @map("unit_price") @db.Decimal(12, 2)
+
+  discountRate   Decimal @default(0) @map("discount_rate") @db.Decimal(5, 2)
+  discountAmount Decimal @default(0) @map("discount_amount") @db.Decimal(12, 2)
+  taxableAmount  Decimal @default(0) @map("taxable_amount") @db.Decimal(14, 2)
+
+  gstRate    Decimal @default(0) @map("gst_rate") @db.Decimal(5, 2)
+  cgstRate   Decimal @default(0) @map("cgst_rate") @db.Decimal(5, 2)
+  sgstRate   Decimal @default(0) @map("sgst_rate") @db.Decimal(5, 2)
+  igstRate   Decimal @default(0) @map("igst_rate") @db.Decimal(5, 2)
+  cgstAmount Decimal @default(0) @map("cgst_amount") @db.Decimal(14, 2)
+  sgstAmount Decimal @default(0) @map("sgst_amount") @db.Decimal(14, 2)
+  igstAmount Decimal @default(0) @map("igst_amount") @db.Decimal(14, 2)
+
+  lineTotal Decimal @default(0) @map("line_total") @db.Decimal(14, 2)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  tenant        Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  invoice       Invoice        @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  inventoryItem InventoryItem? @relation(fields: [inventoryItemId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, id])
+  @@index([tenantId, invoiceId])
+  @@index([tenantId, inventoryItemId])
+  @@map("invoice_items")
+}
+
+// ----------------------------------------------------------------------------
+// Invoice payments
+//
+// Not explicitly requested, but required to make PaymentStatus.PARTIAL
+// meaningful: each recorded payment moves amountPaid/balanceDue on the
+// parent invoice and the app recomputes paymentStatus from the total.
+// ----------------------------------------------------------------------------
+
+model InvoicePayment {
+  id        String @id @default(uuid()) @db.Uuid
+  tenantId  String @map("tenant_id") @db.Uuid
+  invoiceId String @map("invoice_id") @db.Uuid
+
+  amount        Decimal  @db.Decimal(14, 2)
+  paymentMethod String   @map("payment_method") // CASH, CARD, UPI, BANK_TRANSFER, CHEQUE, ...
+  referenceNo   String?  @map("reference_no")
+  paidAt        DateTime @default(now()) @map("paid_at")
+  notes         String?
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  tenant  Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, id])
+  @@index([tenantId, invoiceId])
+  @@map("invoice_payments")
+}
+
+// ----------------------------------------------------------------------------
+// Audit logs
+//
+// Append-only trail of who did what, scoped per tenant and visible only to
+// OWNER (see lib/auth.ts requireOwnerSession()). actorUserId is nullable
+// and SetNull-on-delete rather than a required FK: the log entry has to
+// outlive the actor's own user row (e.g. a deactivated/removed team
+// member's past actions stay on record) — description is written at log
+// time and carries the human-readable summary regardless of whether the
+// actor relation can still be resolved.
+// ----------------------------------------------------------------------------
+
+model AuditLog {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  actorUserId String? @map("actor_user_id") @db.Uuid
+
+  action      AuditAction
+  entityType  String? @map("entity_type") // e.g. "Customer", "InventoryItem" — free text, not an enum, so logging a new entity kind never needs a migration
+  entityId    String? @map("entity_id") @db.Uuid
+  description String // human-readable summary, e.g. "Adjusted stock for SKU-123: +10 (Stock received)"
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  tenant    Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  actorUser User?  @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, createdAt])
+  @@index([tenantId, action])
+  @@map("audit_logs")
+}
